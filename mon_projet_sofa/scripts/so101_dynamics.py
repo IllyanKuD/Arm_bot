@@ -1,115 +1,154 @@
+"""
+Moteur physique articulaire du SO-ARM101 (indépendant de SOFA, numpy uniquement).
+
+Équation résolue à chaque sous-pas :
+    (M(q) + armature) q'' = tau_moteur + tau_servo - h(q, q') - frottements + tau_butées + tau_sol
+
+  * M(q)  : matrice de masse, construite à partir des inerties réelles du URDF
+  * h     : gravité + Coriolis/centrifuge (calculés exactement)
+  * armature, frottements visqueux et secs, gains du servo : paramètres STS3215
+    issus du modèle MuJoCo officiel (SO101/joints_properties.xml)
+
+Deux façons de piloter le bras (combinables) :
+  * `targets` : angles de consigne (rad) -> simule l'asservissement en position du servo,
+                comme le vrai robot (c'est le mode à utiliser pour le voir "fonctionner").
+  * `torques` : couples moteurs directs (N.m).
+"""
 import numpy as np
-from so101_kinematics import JOINTS, JOINT_ORDER, make_T
+
+from so101_kinematics import JOINTS, JOINT_ORDER, INERTIALS, forward_kinematics
 
 N = len(JOINT_ORDER)
 CHAIN = [j["child"] for j in JOINTS]
 
-# --- Inertie réelle extraite du URDF (masse, centre de masse, tenseur d'inertie 3x3) ---
-INERTIAL = {
-    "shoulder_link": dict(mass=0.100006, com=[-0.0307604, -1.66727e-05, -0.0252713],
-        I=[[8.3759e-05, 7.55525e-08, -1.16342e-06], [7.55525e-08, 8.10403e-05, 1.54663e-07], [-1.16342e-06, 1.54663e-07, 2.39783e-05]]),
-    "upper_arm_link": dict(mass=0.103, com=[-0.0898471, -0.00838224, 0.0184089],
-        I=[[4.08002e-05, -1.97819e-05, -4.03016e-08], [-1.97819e-05, 0.000147318, 8.97326e-09], [-4.03016e-08, 8.97326e-09, 0.000142487]]),
-    "lower_arm_link": dict(mass=0.104, com=[-0.0980701, 0.00324376, 0.0182831],
-        I=[[2.87438e-05, 7.41152e-06, 1.26409e-06], [7.41152e-06, 0.000159844, -4.90188e-08], [1.26409e-06, -4.90188e-08, 0.00014529]]),
-    "wrist_link": dict(mass=0.079, com=[-0.000103312, -0.0386143, 0.0281156],
-        I=[[3.68263e-05, 1.7893e-08, -5.28128e-08], [1.7893e-08, 2.5391e-05, 3.6412e-06], [-5.28128e-08, 3.6412e-06, 2.1e-05]]),
-    "gripper_link": dict(mass=0.087, com=[0.000213627, 0.000245138, -0.025187],
-        I=[[2.75087e-05, -3.35241e-07, -5.7352e-06], [-3.35241e-07, 4.33657e-05, -5.17847e-08], [-5.7352e-06, -5.17847e-08, 3.45059e-05]]),
-    "moving_jaw_so101_v1_link": dict(mass=0.012, com=[-0.00157495, -0.0300244, 0.0192755],
-        I=[[6.61427e-06, -3.19807e-07, -5.90717e-09], [-3.19807e-07, 1.89032e-06, -1.09945e-07], [-5.90717e-09, -1.09945e-07, 5.28738e-06]]),
-}
-for _link in INERTIAL:
-    INERTIAL[_link]["com_arr"] = np.array(INERTIAL[_link]["com"])
-    INERTIAL[_link]["I_arr"] = np.array(INERTIAL[_link]["I"])
+# --- Butées mécaniques (rad), lues dans le URDF ---
+JOINT_LIMITS = {j["name"]: dict(lower=j["lower"], upper=j["upper"], effort=j["effort"]) for j in JOINTS}
+LOWER = np.array([JOINT_LIMITS[n]["lower"] for n in JOINT_ORDER])
+UPPER = np.array([JOINT_LIMITS[n]["upper"] for n in JOINT_ORDER])
 
-# --- Butées mécaniques réelles (rad) et couple max, extraits du URDF ---
-JOINT_LIMITS = {
-    "shoulder_pan":  dict(lower=-1.91986, upper=1.91986, effort=10.0),
-    "shoulder_lift": dict(lower=-1.74533, upper=1.74533, effort=10.0),
-    "elbow_flex":    dict(lower=-1.69,    upper=1.69,    effort=10.0),
-    "wrist_flex":    dict(lower=-1.65806, upper=1.65806, effort=10.0),
-    "wrist_roll":    dict(lower=-2.74385, upper=2.84121, effort=10.0),
-    "gripper":       dict(lower=-0.174533, upper=1.74533, effort=10.0),
-}
-LIMIT_K = 40.0   # raideur de la butée mécanique (ressort) en N.m/rad
-LIMIT_C = 0.5    # amortissement de la butée
+# --- Servo Feetech STS3215 (valeurs du modèle MuJoCo so101_new_calib.xml) ---
+ARMATURE = 0.028        # inertie rotor ramenée à l'articulation (kg.m^2)
+DAMPING = 0.60          # frottement visqueux (N.m.s/rad)
+FRICTION = 0.052        # frottement sec (N.m)
+SERVO_KP = 998.22       # gain proportionnel de l'asservissement (N.m/rad)
+SERVO_KV = 2.731        # gain dérivé (N.m.s/rad)
+MAX_TORQUE = 2.94       # couple max du servo (N.m)
+
+LIMIT_K = 300.0         # raideur de butée (N.m/rad)
+LIMIT_C = 2.0           # amortissement de butée (N.m.s/rad)
+
+# Données d'inertie pré-calculées
+_INERT = [(INERTIALS[l]["mass"], INERTIALS[l]["com"], INERTIALS[l]["I"]) for l in CHAIN]
 
 
-def forward_all(angles):
-    """Pivots et axes (monde) de chaque articulation + pose (4x4) de chaque lien de la chaîne."""
-    T = np.eye(4)
-    pivots = np.zeros((N, 3))
-    axes = np.zeros((N, 3))
-    links = {}
-    for i, j in enumerate(JOINTS):
-        T_origin = make_T(j["xyz"], j["rpy"])
-        T_pivot = T @ T_origin
-        pivots[i] = T_pivot[:3, 3]
-        axes[i] = T_pivot[:3, :3] @ np.array([0.0, 0.0, 1.0])
-        T_theta = make_T([0, 0, 0], [0, 0, angles[i]])
-        T = T_pivot @ T_theta
-        links[j["child"]] = T
-    return pivots, axes, links
-
-
-def _dynamics_substep(angles, angvels, torques, dt, g, damping, ground_k, ground_c, ground_z):
-    pivots, axes, links = forward_all(angles)
-    M = np.zeros((N, N))
-    tau_grav = np.zeros(N)
-    tau_contact = np.zeros(N)
-    tau_limits = np.zeros(N)
-    angvels_arr = np.asarray(angvels)
-
+def _jacobians(angles):
+    """Jacobiennes (linéaire au centre de masse, angulaire) de chaque lien mobile."""
+    pivots, axes, links = forward_kinematics(angles)
+    out = []
     for k, link in enumerate(CHAIN):
-        data = INERTIAL[link]
-        m, c, Ibody = data["mass"], data["com_arr"], data["I_arr"]
+        m, c, Ibody = _INERT[k]
         T0 = links[link]
         R0 = T0[:3, :3]
-        com_pos = T0[:3, 3] + R0 @ c
-
-        kk = k + 1  # joints 0..k affectent le lien k
+        com = T0[:3, 3] + R0 @ c
+        kk = k + 1                       # les articulations 0..k font bouger le lien k
         Jv = np.zeros((3, N))
         Jw = np.zeros((3, N))
         Jw[:, :kk] = axes[:kk].T
-        Jv[:, :kk] = np.cross(axes[:kk], com_pos - pivots[:kk]).T
-
-        M += m * (Jv.T @ Jv) + Jw.T @ (R0 @ Ibody @ R0.T) @ Jw
-        tau_grav += Jv.T @ np.array([0, 0, -m * g])
-
-        if com_pos[2] < ground_z:
-            pen = ground_z - com_pos[2]
-            v_point = Jv @ angvels_arr
-            f_z = max(ground_k * pen - ground_c * v_point[2], 0.0)
-            tau_contact += Jv.T @ np.array([0, 0, f_z])
-
-    # Butées mécaniques (ressort-amortisseur quand on dépasse la limite)
-    for i, name in enumerate(JOINT_ORDER):
-        lim = JOINT_LIMITS[name]
-        if angles[i] > lim["upper"]:
-            tau_limits[i] -= LIMIT_K * (angles[i] - lim["upper"]) + LIMIT_C * angvels_arr[i]
-        elif angles[i] < lim["lower"]:
-            tau_limits[i] -= LIMIT_K * (angles[i] - lim["lower"]) + LIMIT_C * angvels_arr[i]
-
-    M += 1e-9 * np.eye(N)
-    torques = np.asarray(torques)
-    tau_total = torques + tau_grav + tau_contact + tau_limits - damping * angvels_arr
-    angaccel = np.linalg.solve(M, tau_total)
-    angvels_new = angvels_arr + angaccel * dt
-    angles_new = np.asarray(angles) + angvels_new * dt
-    return angles_new, angvels_new
+        Jv[:, :kk] = np.cross(axes[:kk], com - pivots[:kk]).T
+        out.append((Jv, Jw, R0 @ Ibody @ R0.T, com))
+    return out
 
 
-def dynamics_step(angles, angvels, torques, dt_frame, n_substeps=50,
-                   g=9.81, damping=0.05, ground_k=800.0, ground_c=40.0, ground_z=0.0):
-    """Avance la simulation de dt_frame (ex: 0.02s = un pas SOFA), en sous-échantillonnant
-    pour rester stable (l'intégrateur explicite exige un pas très fin vu les faibles inerties)."""
-    dt_sub = dt_frame / n_substeps
-    torques = [max(-JOINT_LIMITS[n]["effort"], min(JOINT_LIMITS[n]["effort"], t))
-               for n, t in zip(JOINT_ORDER, torques)]
-    angles = np.asarray(angles, dtype=float)
-    angvels = np.asarray(angvels, dtype=float)
+def mass_and_bias(angles, angvels, g=9.81):
+    """Renvoie M(q) (sans armature), h(q,q') = Coriolis + gravité, et les jacobiennes."""
+    qd = np.asarray(angvels, dtype=float)
+    J = _jacobians(angles)
+    # dérivée temporelle des jacobiennes par différence finie le long de q'
+    eps = 1e-6
+    speed = np.linalg.norm(qd)
+    J2 = _jacobians(np.asarray(angles) + eps * qd / speed) if speed > 1e-9 else None
+
+    M = np.zeros((N, N))
+    h = np.zeros(N)
+    for k, (Jv, Jw, Iw, com) in enumerate(J):
+        m = _INERT[k][0]
+        M += m * (Jv.T @ Jv) + Jw.T @ Iw @ Jw
+        h -= Jv.T @ np.array([0.0, 0.0, -m * g])          # gravité
+        if J2 is not None:
+            Jv2, Jw2, _, _ = J2[k]
+            Jv_dot = (Jv2 - Jv) / eps * speed
+            Jw_dot = (Jw2 - Jw) / eps * speed
+            w = Jw @ qd
+            h += m * Jv.T @ (Jv_dot @ qd)
+            h += Jw.T @ (Iw @ (Jw_dot @ qd) + np.cross(w, Iw @ w))
+    return M, h, J
+
+
+def servo_torque(angles, angvels, targets):
+    """Couple produit par l'asservissement en position (saturé)."""
+    targets = np.clip(np.asarray(targets, dtype=float), LOWER, UPPER)
+    tau = SERVO_KP * (targets - angles) - SERVO_KV * np.asarray(angvels)
+    return np.clip(tau, -MAX_TORQUE, MAX_TORQUE)
+
+
+def _substep(q, qd, torques, targets, dt, g, ground_k, ground_c, ground_z, friction=True):
+    M, h, J = mass_and_bias(q, qd, g)
+    M += ARMATURE * np.eye(N)
+
+    tau = np.array(torques, dtype=float)
+    if targets is not None:
+        tau += servo_torque(q, qd, targets)
+    tau = np.clip(tau, -MAX_TORQUE, MAX_TORQUE)          # un seul moteur par articulation
+    tau -= h
+
+    if friction:
+        tau -= DAMPING * qd + FRICTION * np.tanh(qd / 0.01)
+
+    # Butées mécaniques : ressort-amortisseur unilatéral
+    over = q > UPPER
+    under = q < LOWER
+    tau[over] -= LIMIT_K * (q[over] - UPPER[over]) + LIMIT_C * np.maximum(qd[over], 0)
+    tau[under] -= LIMIT_K * (q[under] - LOWER[under]) + LIMIT_C * np.minimum(qd[under], 0)
+
+    # Contact simple avec le sol (sur le centre de masse de chaque lien)
+    if ground_k > 0:
+        for Jv, _, _, com in J:
+            if com[2] < ground_z:
+                vz = (Jv @ qd)[2]
+                fz = max(ground_k * (ground_z - com[2]) - ground_c * vz, 0.0)
+                tau += Jv.T @ np.array([0.0, 0.0, fz])
+
+    qdd = np.linalg.solve(M, tau)
+    qd_new = qd + qdd * dt                 # Euler semi-implicite (symplectique)
+    q_new = q + qd_new * dt
+    return q_new, qd_new
+
+
+def dynamics_step(angles, angvels, torques=None, dt_frame=0.02, n_substeps=10, targets=None,
+                  g=9.81, ground_k=800.0, ground_c=40.0, ground_z=0.0, friction=True):
+    """Avance la simulation de dt_frame secondes (un pas SOFA), découpé en n_substeps.
+
+    angles, angvels : état courant (6 valeurs, rad et rad/s)
+    torques         : couples moteurs directs (N.m), ou None
+    targets         : consignes de position (rad) pour le servo, ou None
+    Renvoie (angles, angvels) sous forme de listes.
+    """
+    q = np.asarray(angles, dtype=float).copy()
+    qd = np.asarray(angvels, dtype=float).copy()
+    if torques is None:
+        torques = np.zeros(N)
+    dt = dt_frame / n_substeps
     for _ in range(n_substeps):
-        angles, angvels = _dynamics_substep(angles, angvels, torques, dt_sub,
-                                             g, damping, ground_k, ground_c, ground_z)
-    return angles.tolist(), angvels.tolist()
+        q, qd = _substep(q, qd, torques, targets, dt, g, ground_k, ground_c, ground_z, friction)
+    if not (np.all(np.isfinite(q)) and np.all(np.isfinite(qd))):
+        raise FloatingPointError("La simulation a divergé (NaN/inf) : réduire dt ou augmenter n_substeps.")
+    return q.tolist(), qd.tolist()
+
+
+def total_energy(angles, angvels, g=9.81):
+    """Énergie cinétique + potentielle (sert aux tests)."""
+    M, _, J = mass_and_bias(angles, np.zeros(N), g)
+    qd = np.asarray(angvels)
+    ke = 0.5 * qd @ (M + ARMATURE * np.eye(N)) @ qd
+    pe = sum(_INERT[k][0] * g * J[k][3][2] for k in range(N))
+    return ke + pe
