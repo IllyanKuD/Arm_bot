@@ -1,0 +1,33 @@
+{
+  "_aide": "sign : 1 ou -1 si l'articulation simulée tourne dans le mauvais sens ; offset_deg : décalage ajouté (degrés) ; pince : 0..100 LeRobot -> degrés URDF. Le fichier est relu automatiquement pendant que le pont tourne.",
+  "joints": {
+    "shoulder_pan": {
+      "sign": 1,
+      "offset_deg": 0.0
+    },
+    "shoulder_lift": {
+      "sign": 1,
+      "offset_deg": -5.65
+    },
+    "elbow_flex": {
+      "sign": 1,
+      "offset_deg": -13.03
+    },
+    "wrist_flex": {
+      "sign": 1,
+      "offset_deg": 102.2
+    },
+    "wrist_roll": {
+      "sign": -1,
+      "offset_deg": -8.92
+    }
+  },
+  "gripper": {
+    "deg_at_0": -44.21,
+    "deg_at_100": 61.96
+  },
+  "ports": {
+    "leader_serial": "5C94084275",
+    "follower_serial": "5C93131519"
+  }
+}
